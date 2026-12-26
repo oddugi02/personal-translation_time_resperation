@@ -1,0 +1,1672 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>시간은 호흡이다</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #ffffff;
+      color: #000000;
+      font-family: "Helvetica Neue", Helvetica, Arial, sans-serif;
+    }
+    canvas {
+      display: block;
+      position: fixed;
+      inset: 0;
+      z-index: 0;
+    }
+  </style>
+</head>
+<body>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/p5.js/1.9.4/p5.min.js"></script>
+  <script>
+    const COUNT = 12;
+    const MIN_SIZE = 30;
+    const MAX_SIZE = 110;
+    const ROT_SPEED = 0.0036;
+    const SHAKE_AMP = 2.2;
+    const SHAKE_FREQ = 0.0072;
+    const UI_PULSE_AMP = 0.016;
+    const UI_COMPRESS_PULL = 0.012;
+    const UI_EXPAND_PUSH = 0.018;
+    const SKY = [168, 216, 245];
+
+    const NOISE_COLORS = [
+      { rgb: [0, 210, 255], ox: -2, oy: 0.6 },
+      { rgb: [255, 0, 160], ox: 1.8, oy: -0.5 },
+      { rgb: [255, 238, 0], ox: 0.4, oy: 1.8 },
+      { rgb: [0, 0, 0], ox: 0, oy: 0 },
+      { rgb: [255, 72, 32], ox: -1, oy: 1 },
+      { rgb: [110, 0, 255], ox: 1.2, oy: 0.6 },
+      { rgb: [0, 255, 110], ox: -0.6, oy: -1.2 },
+      { rgb: [255, 110, 210], ox: 0.8, oy: -0.8 },
+      { rgb: [32, 72, 255], ox: -1.4, oy: -0.4 },
+      { rgb: [255, 255, 255], ox: 0.5, oy: 0.5 },
+      { rgb: [170, 255, 48], ox: -0.4, oy: 1.2 },
+      { rgb: [255, 148, 0], ox: 1.4, oy: 0.3 },
+      { rgb: [0, 180, 140], ox: -1.6, oy: 0.2 },
+      { rgb: [220, 60, 255], ox: 0.9, oy: -1.1 },
+    ];
+
+    const PHASE = {
+      INHALE: "inhale",
+      PEAK: "peak",
+      EXHALE: "exhale",
+      RETURN: "return",
+    };
+
+    const DUR = {
+      INHALE: 5600,
+      PEAK: 1320,
+      EXHALE: 4800,
+      RETURN: 2000,
+    };
+
+    let digits = [];
+    let globalAngle = 0;
+    let activeBreaths = [];
+    let ambientLoose = 0;
+    let globalOthersFade = 1;
+    let globalCompress = 0;
+    let globalExpand = 0;
+    let uiBreathScale = 1;
+    let usedComboKeys = new Set();
+    let lastComboKey = null;
+
+    const ALL_COMBOS = (() => {
+      const list = [];
+      for (let count = 2; count <= 4; count++) {
+        for (let start = 0; start < COUNT; start++) {
+          const indices = [];
+          for (let n = 0; n < count; n++) indices.push((start + n) % COUNT);
+          list.push(indices);
+        }
+      }
+      return list;
+    })();
+
+    function comboKey(indices) {
+      return indices.map((i) => i + 1).join(",");
+    }
+
+    function easeInCubic(t) { return t * t * t; }
+    function easeOutCubic(t) { return 1 - Math.pow(1 - t, 3); }
+    function easeInOutCubic(t) {
+      return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+    }
+    function easeOutExpo(t) {
+      return t >= 1 ? 1 : 1 - Math.pow(2, -10 * t);
+    }
+    function easeOutBack(t) {
+      const c1 = 1.70158;
+      const c3 = c1 + 1;
+      return 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2);
+    }
+    function easeInOutSine(t) {
+      return -(Math.cos(Math.PI * t) - 1) / 2;
+    }
+    function easeInExpo(t) {
+      return t <= 0 ? 0 : Math.pow(2, 10 * (t - 1));
+    }
+    function easeInQuad(t) {
+      return t * t;
+    }
+    function clamp(v, a, b) {
+      return Math.max(a, Math.min(b, v));
+    }
+
+    function skyA(alpha) {
+      return color(SKY[0], SKY[1], SKY[2], alpha);
+    }
+
+    function compressTint(alpha, emphasis) {
+      const e = clamp(emphasis || 0, 0, 1);
+      if (e < 0.02) return skyA(alpha);
+      return color(
+        lerp(SKY[0], 255, e * 0.72),
+        lerp(SKY[1], 48, e * 0.78),
+        lerp(SKY[2], 155, e * 0.68),
+        alpha
+      );
+    }
+
+    function drawNoisePixel(x, y, size, colorIdx, alpha) {
+      const ch = NOISE_COLORS[colorIdx % NOISE_COLORS.length];
+      fill(ch.rgb[0], ch.rgb[1], ch.rgb[2], alpha);
+      noStroke();
+      rect(x + ch.ox, y + ch.oy, size, size);
+    }
+
+    function pickNoiseColor(i, seed, t) {
+      return Math.floor(noise(i, seed + 2, t * 1.9) * NOISE_COLORS.length) % NOISE_COLORS.length;
+    }
+
+    function drawTvStaticCluster(cx, cy, clusterR, pull, seed, t) {
+      const cell = 6;
+      const count = Math.floor(85 + pull * 120);
+      const threshold = 0.46 - pull * 0.12;
+
+      for (let i = 0; i < count; i++) {
+        const flicker = noise(seed, i * 0.13, t * 2.8);
+        if (flicker < threshold) continue;
+
+        const ang = noise(i, seed, t * 1.5) * TWO_PI;
+        const rad = Math.sqrt(noise(i, seed + 1, t)) * clusterR;
+        const gx = Math.floor((cx + Math.cos(ang) * rad) / cell) * cell;
+        const gy = Math.floor((cy + Math.sin(ang) * rad * 0.88) / cell) * cell;
+
+        const colorIdx = pickNoiseColor(i, seed, t);
+        const alpha = flicker > 0.82 ? 210 : 165;
+        const blocks = flicker > 0.92 ? 3 : flicker > 0.78 ? 2 : 1;
+        const size = cell * blocks;
+
+        if (noise(i, seed + 3, t) > 0.84) {
+          const glitchN = 3 + Math.floor(noise(i, seed + 4, t) * 4);
+          for (let g = 0; g < glitchN; g++) {
+            const gi = pickNoiseColor(i + g * 17, seed + g, t + g);
+            drawNoisePixel(gx, gy, cell, gi, 135);
+          }
+        } else {
+          drawNoisePixel(gx, gy, size, colorIdx, alpha);
+        }
+      }
+    }
+
+    function drawMagentaNoiseBadge(x, y, w, h, pull, seed, t) {
+      const cell = 3;
+      const count = Math.floor(22 + pull * 34);
+      const threshold = 0.4 - pull * 0.14;
+      rectMode(CORNER);
+      noStroke();
+
+      for (let i = 0; i < count; i++) {
+        const flicker = noise(seed, i * 0.17, t * 3.2);
+        if (flicker < threshold) continue;
+
+        const bx = x + noise(i, seed, t * 1.4) * w;
+        const by = y + noise(seed, i, t * 1.7) * h;
+        const gx = Math.floor(bx / cell) * cell;
+        const gy = Math.floor(by / cell) * cell;
+        const blocks = flicker > 0.9 ? 2 : 1;
+        const size = cell * blocks;
+        const alpha = lerp(140, 235, pull) * (0.65 + flicker * 0.35);
+        fill(255, 0, 140, alpha);
+        rect(gx, gy, size, size);
+      }
+    }
+
+    function computeShake(seed, timeMs, intensity) {
+      if (intensity <= 0.001) return { x: 0, y: 0 };
+      const t = timeMs * SHAKE_FREQ;
+      const amp = intensity * SHAKE_AMP;
+      return {
+        x: Math.sin(t * 7.5 + seed) * amp,
+        y: Math.cos(t * 6.8 + seed * 1.2) * amp * 0.88,
+      };
+    }
+
+    function applyCompressDrift(s, d, cx, cy, rx, ry, now, loose) {
+      const t = now * 0.00042;
+      const ws = d.warpSeed * 0.008;
+      const thetaDrift =
+        ((noise(d.shakeSeed, t, ws) - 0.5) * 0.0055 +
+          (noise(ws, d.warpSeed, t + 17) - 0.5) * 0.0032) *
+        loose;
+      s.frozenTheta += thetaDrift;
+
+      const wanderScale = loose * (0.55 + (1 - loose) * 0.25);
+      s.wanderX = (noise(d.shakeSeed * 0.07, t * 1.25, ws) - 0.5) * rx * 0.2 * wanderScale;
+      s.wanderY = (noise(ws, t * 1.05, d.warpSeed * 0.06) - 0.5) * ry * 0.17 * wanderScale;
+      s.wanderRot = (noise(d.warpSeed, t * 0.9, ws + 3) - 0.5) * 0.55 * loose;
+    }
+
+    function applyVortexInhale(s, frozen, d, centerX, centerY, pull, now, loose) {
+      const free = (loose ?? 0.5) * (1 - pull * 0.88);
+      const suck = easeInExpo(pull) * 0.72 + easeInCubic(pull) * 0.28;
+      const accel = easeInQuad(pull);
+
+      const dx = centerX - frozen.x;
+      const dy = centerY - frozen.y;
+      const dist = Math.hypot(dx, dy) || 1;
+      const ux = dx / dist;
+      const uy = dy / dist;
+      const px = -uy;
+      const py = ux;
+
+      const spiralAmp = dist * (0.06 + free * 0.1) * (1 - suck * 0.82);
+      const spiral =
+        spiralAmp * Math.sin(suck * Math.PI * 2.4 + d.warpSeed * 0.01) * (1 - accel * 0.5);
+      const pinch = 1 - Math.exp(-suck * 4.8);
+      const rush = lerp(0.38 + free * 0.06, 1.04, pinch);
+
+      const wx = (s.wanderX || 0) * (1 - suck * 0.95) * free;
+      const wy = (s.wanderY || 0) * (1 - suck * 0.95) * free;
+
+      let x = frozen.x + dx * rush + px * spiral + wx;
+      let y = frozen.y + dy * rush + py * spiral + wy;
+      const nest = suck * suck * 0.42;
+      x = lerp(x, centerX, nest);
+      y = lerp(y, centerY, nest);
+      s.displayX = x;
+      s.displayY = y;
+
+      const stretch = suck * (0.55 + accel * 0.4);
+      s.displayScale = frozen.scale * lerp(1, 0.035, suck) * (1 - s.stackOrder * 0.03);
+      s.displayFlatten = lerp(1, 0.06, suck);
+      s.displayScaleX = 1 + stretch * (0.75 + Math.abs(ux) * 0.55);
+      s.displayRot =
+        lerp(frozen.rot, Math.atan2(dy, dx), suck * 0.94) + (s.wanderRot || 0) * free * 0.35;
+
+      s.shearX = suck * (0.48 + accel * 0.28) * ux + suck * uy * 0.14;
+      s.shearY = suck * (0.44 + accel * 0.24) * uy - suck * ux * 0.14;
+      s.displayDepth = frozen.depth + suck * 2.1;
+      s.displayAlpha = lerp(255, 185, suck * 0.48);
+      s.suckSpeed = suck * (0.4 + accel * 0.6);
+      s.compressEmphasis = clamp(suck * (0.55 + accel * 0.45), 0, 1);
+      s.windUx = ux;
+      s.windUy = uy;
+      s.rubUx = ux;
+      s.rubUy = uy;
+    }
+
+    function catmullPt(p0, p1, p2, p3, u) {
+      const u2 = u * u;
+      const u3 = u2 * u;
+      return {
+        x:
+          0.5 *
+          (2 * p1.x +
+            (-p0.x + p2.x) * u +
+            (2 * p0.x - 5 * p1.x + 4 * p2.x - p3.x) * u2 +
+            (-p0.x + 3 * p1.x - 3 * p2.x + p3.x) * u3),
+        y:
+          0.5 *
+          (2 * p1.y +
+            (-p0.y + p2.y) * u +
+            (2 * p0.y - 5 * p1.y + 4 * p2.y - p3.y) * u2 +
+            (-p0.y + 3 * p1.y - 3 * p2.y + p3.y) * u3),
+      };
+    }
+    function lerpAngle(a, b, t) {
+      const d = ((b - a + Math.PI) % (2 * Math.PI)) - Math.PI;
+      return a + d * t;
+    }
+
+    function lerpRot(a, b, t) {
+      return lerpAngle(a, b, clamp(t, 0, 1));
+    }
+
+    function resetDigitPose(d, orbit) {
+      d.displayRot = orbit.rot;
+      d.displayFlatten = 1;
+      d.displayScaleX = 1;
+      d.shearX = 0;
+      d.shearY = 0;
+      d.suckSpeed = 0;
+      d.friction = 0;
+      d.compressEmphasis = 0;
+    }
+
+    function relaxDigitDeform(s, live, amount) {
+      const t = clamp(amount, 0, 1);
+      s.displayRot = lerpRot(s.displayRot, live.rot, t);
+      s.displayFlatten = lerp(s.displayFlatten ?? 1, 1, t);
+      s.displayScaleX = lerp(s.displayScaleX ?? 1, 1, t);
+      s.shearX = lerp(s.shearX || 0, 0, t);
+      s.shearY = lerp(s.shearY || 0, 0, t);
+      s.suckSpeed = lerp(s.suckSpeed || 0, 0, t);
+      s.compressEmphasis = lerp(s.compressEmphasis || 0, 0, t);
+      s.wanderRot = lerp(s.wanderRot || 0, 0, t);
+    }
+
+    function viewportPad(scale) {
+      return Math.max(56, scale * 0.62);
+    }
+
+    function clampToViewport(x, y, scale) {
+      const pad = viewportPad(scale);
+      return {
+        x: clamp(x, pad, width - pad),
+        y: clamp(y, pad, height - pad),
+      };
+    }
+
+    function maxBurstDist(cx, cy, angle, scale) {
+      const pad = viewportPad(scale);
+      const cos = Math.cos(angle);
+      const sin = Math.sin(angle);
+      let maxD = Infinity;
+      if (cos > 0.001) maxD = Math.min(maxD, (width - pad - cx) / cos);
+      if (cos < -0.001) maxD = Math.min(maxD, (pad - cx) / cos);
+      if (sin > 0.001) maxD = Math.min(maxD, (height - pad - cy) / sin);
+      if (sin < -0.001) maxD = Math.min(maxD, (pad - cy) / sin);
+      if (!Number.isFinite(maxD) || maxD < 0) return 0;
+      return maxD * 0.82;
+    }
+
+    class Digit {
+      constructor(index) {
+        this.index = index;
+        this.label = String(index + 1);
+        this.offset =
+          (index / COUNT) * Math.PI * 2 +
+          (index % 4 - 1.5) * 0.22 +
+          (Math.random() - 0.5) * 0.28;
+        this.shakeSeed = Math.random() * 1000;
+        this.warpSeed = Math.random() * 500;
+        this.displayX = 0;
+        this.displayY = 0;
+        this.displayScale = MIN_SIZE;
+        this.displayRot = 0;
+        this.displayDepth = 0;
+        this.displayAlpha = 255;
+        this.shakeX = 0;
+        this.shakeY = 0;
+        this.shearX = 0;
+        this.shearY = 0;
+        this.friction = 0;
+        this.rubUx = 1;
+        this.rubUy = 0;
+        this.suckSpeed = 0;
+        this.windUx = 1;
+        this.windUy = 0;
+        this.compressEmphasis = 0;
+        this.displayFlatten = 1;
+        this.displayScaleX = 1;
+      }
+
+      orbitPoint(theta, cx, cy, rx, ry, now) {
+        const t = now * 0.00032;
+        const ws = this.warpSeed * 0.01;
+        const warp1 = noise(Math.cos(theta) + ws, Math.sin(theta) - ws, t) - 0.5;
+        const warp2 = noise(theta * 0.4 + ws, t + 40, ws) - 0.5;
+        const thetaW = theta + warp1 * 0.28 + warp2 * 0.12;
+        const rxW = rx * (1 + warp1 * 0.22 + warp2 * 0.1);
+        const ryW = ry * (1 + warp2 * 0.2 - warp1 * 0.08);
+        const x = cx + Math.cos(thetaW) * rxW + warp2 * rx * 0.06;
+        const y = cy + Math.sin(thetaW) * ryW + warp1 * ry * 0.06;
+        const depth = Math.sin(thetaW) + warp1 * 0.35;
+        const scale = MIN_SIZE + ((depth + 1) / 2) * (MAX_SIZE - MIN_SIZE);
+        const rot = warp1 * 0.9 + warp2 * 0.55 + thetaW * 0.08;
+        return { x, y, depth, scale, rot, theta: thetaW };
+      }
+
+      liveOrbit(cx, cy, rx, ry, angle, now) {
+        return this.orbitPoint(angle + this.offset, cx, cy, rx, ry, now);
+      }
+
+      updateShake(intensity, timeMs) {
+        const s = computeShake(this.shakeSeed, timeMs, intensity);
+        this.shakeX = s.x;
+        this.shakeY = s.y;
+      }
+    }
+
+    function pickBreathGroup(busy) {
+      const isFree = (indices) => indices.every((i) => !busy.has(i));
+
+      const filterCandidates = (skipUsed) =>
+        ALL_COMBOS.filter((indices) => {
+          const key = comboKey(indices);
+          if (!isFree(indices)) return false;
+          if (key === lastComboKey) return false;
+          if (skipUsed && usedComboKeys.has(key)) return false;
+          return true;
+        });
+
+      let candidates = filterCandidates(true);
+
+      if (candidates.length === 0) {
+        usedComboKeys.clear();
+        candidates = filterCandidates(false);
+      }
+
+      if (candidates.length === 0) return null;
+
+      const choice = candidates[Math.floor(Math.random() * candidates.length)];
+      const key = comboKey(choice);
+      usedComboKeys.add(key);
+      lastComboKey = key;
+      return choice.slice();
+    }
+
+    function busyIndices() {
+      const busy = new Set();
+      activeBreaths.forEach((b) => b.indices.forEach((i) => busy.add(i)));
+      return busy;
+    }
+
+    function spawnBreath(cx, cy, rx, ry) {
+      const indices = pickBreathGroup(busyIndices());
+      if (!indices) return false;
+      activeBreaths.push(new BreathCycle(indices, cx, cy, rx, ry, globalAngle, digits));
+      return true;
+    }
+
+    class BreathCycle {
+      constructor(indices, cx, cy, rx, ry, angle, digitList) {
+        this.indices = indices;
+        this.phase = PHASE.INHALE;
+        this.phaseStart = millis();
+        this.phaseProgress = 0;
+        this.chainSpawned = false;
+        this.compressCenter = { x: 0, y: 0 };
+        this.vortexX = cx;
+        this.vortexY = cy;
+        this.states = {};
+
+        let sx = 0;
+        let sy = 0;
+        indices.forEach((i, order) => {
+          const d = digitList[i];
+          const o = d.orbitPoint(angle + d.offset, cx, cy, rx, ry, millis());
+          sx += o.x;
+          sy += o.y;
+          this.states[i] = {
+            frozenTheta: o.theta,
+            stackOrder: order,
+            explodeAngle: 0,
+            explodeMaxDist: 0,
+            explodeOffsetX: 0,
+            explodeOffsetY: 0,
+            scaleBurst: 1,
+            displayX: o.x,
+            displayY: o.y,
+            displayScale: o.scale,
+            displayRot: o.rot,
+            displayDepth: o.depth,
+            displayAlpha: 255,
+            shearX: 0,
+            shearY: 0,
+            shakeX: 0,
+            shakeY: 0,
+            friction: 0,
+            rubUx: 1,
+            rubUy: 0,
+            wanderX: 0,
+            wanderY: 0,
+            wanderRot: 0,
+            suckSpeed: 0,
+            windUx: 1,
+            windUy: 0,
+            compressEmphasis: 0,
+            displayFlatten: 1,
+            displayScaleX: 1,
+          };
+        });
+        this.compressCenter.x = sx / indices.length;
+        this.compressCenter.y = sy / indices.length;
+      }
+
+      getLoose() {
+        if (this.phase === PHASE.INHALE) return lerp(0.72, 0.08, easeInOutSine(this.phaseProgress));
+        if (this.phase === PHASE.PEAK) return lerp(0.12, 0.04, this.phaseProgress);
+        return 0;
+      }
+
+      getRotationFactor() {
+        if (this.phase === PHASE.INHALE) return lerp(1, 0.28, easeInOutSine(this.phaseProgress));
+        if (this.phase === PHASE.PEAK) return lerp(0.22, 0.08, this.phaseProgress);
+        if (this.phase === PHASE.EXHALE) return lerp(0.2, 0.85, this.phaseProgress);
+        if (this.phase === PHASE.RETURN) return lerp(0.75, 1, this.phaseProgress);
+        return 1;
+      }
+
+      update(now, cx, cy, rx, ry, angle, digitList) {
+        const elapsed = now - this.phaseStart;
+
+        if (this.phase === PHASE.INHALE) {
+          this.phaseProgress = clamp(elapsed / DUR.INHALE, 0, 1);
+          const pull = this.phaseProgress;
+          const loose = this.getLoose();
+
+          this.indices.forEach((i) => {
+            const d = digitList[i];
+            const s = this.states[i];
+            applyCompressDrift(s, d, cx, cy, rx, ry, now, loose);
+            const frozen = d.orbitPoint(s.frozenTheta, cx, cy, rx, ry, now);
+
+            applyVortexInhale(
+              s,
+              frozen,
+              d,
+              this.compressCenter.x,
+              this.compressCenter.y,
+              pull,
+              now,
+              loose
+            );
+
+            s.friction =
+              easeInOutSine(Math.max(0, (pull - 0.04) / 0.96)) * (0.45 + (s.suckSpeed || 0) * 0.55);
+            s.shakeX = 0;
+            s.shakeY = 0;
+          });
+
+          if (this.phaseProgress >= 1) {
+            this.phase = PHASE.PEAK;
+            this.phaseStart = now;
+          }
+          return true;
+        }
+
+        if (this.phase === PHASE.PEAK) {
+          this.phaseProgress = clamp(elapsed / DUR.PEAK, 0, 1);
+          const loose = this.getLoose();
+          const cx0 = this.compressCenter.x;
+          const cy0 = this.compressCenter.y;
+
+          this.indices.forEach((i, idx) => {
+            const d = digitList[i];
+            const s = this.states[i];
+            applyCompressDrift(s, d, cx, cy, rx, ry, now, loose * 0.25);
+            const frozen = d.orbitPoint(s.frozenTheta, cx, cy, rx, ry, now);
+
+            applyVortexInhale(s, frozen, d, cx0, cy0, 1, now, loose);
+
+            const stack = (idx - (this.indices.length - 1) / 2) * 0.12;
+            const hold = 0.22 + (1 - this.phaseProgress) * 0.12;
+            s.displayX = lerp(s.displayX, cx0 + stack, hold);
+            s.displayY = lerp(s.displayY, cy0 + (idx % 2 === 0 ? -0.35 : 0.35), hold);
+            s.displayScale *= lerp(1, 0.9, easeInOutSine(this.phaseProgress) * 0.15);
+            s.displayFlatten = min(s.displayFlatten, 0.08);
+            s.suckSpeed = lerp(1, 0.7, this.phaseProgress);
+            s.compressEmphasis = lerp(1, 0.82, easeInOutSine(this.phaseProgress));
+            s.friction = 1;
+            s.shakeX = 0;
+            s.shakeY = 0;
+          });
+
+          if (this.phaseProgress >= 1) {
+            this.phase = PHASE.EXHALE;
+            this.phaseStart = now;
+            this.indices.forEach((i) => {
+              const d = digitList[i];
+              const s = this.states[i];
+              const frozen = d.orbitPoint(s.frozenTheta, cx, cy, rx, ry, now);
+              s.explodeAngle = Math.random() * Math.PI * 2;
+              const limit = maxBurstDist(
+                this.compressCenter.x,
+                this.compressCenter.y,
+                s.explodeAngle,
+                frozen.scale
+              );
+              s.explodeMaxDist = limit * (0.5 + Math.random() * 0.42);
+              s.scaleBurst = 1.42 + Math.random() * 0.4;
+            });
+          }
+          return true;
+        }
+
+        if (this.phase === PHASE.EXHALE) {
+          if (!this.chainSpawned) {
+            this.chainSpawned = spawnBreath(cx, cy, rx, ry);
+          }
+
+          this.phaseProgress = clamp(elapsed / DUR.EXHALE, 0, 1);
+          const spread = easeOutCubic(this.phaseProgress);
+          const burst = easeOutExpo(Math.min(spread * 0.72, 1));
+          const settle = easeOutCubic(this.phaseProgress);
+
+          this.indices.forEach((i) => {
+            const d = digitList[i];
+            const s = this.states[i];
+            const frozen = d.orbitPoint(s.frozenTheta, cx, cy, rx, ry, now);
+            const live = d.liveOrbit(cx, cy, rx, ry, angle, now);
+
+            const dist = s.explodeMaxDist * burst * (1 - settle * 0.18);
+            s.explodeOffsetX = Math.cos(s.explodeAngle) * dist;
+            s.explodeOffsetY = Math.sin(s.explodeAngle) * dist;
+
+            const fromX = this.compressCenter.x + s.explodeOffsetX;
+            const fromY = this.compressCenter.y + s.explodeOffsetY;
+            const merge = easeInOutCubic(Math.max(0, (this.phaseProgress - 0.52) / 0.48));
+
+            const pos = clampToViewport(
+              lerp(fromX, live.x, merge),
+              lerp(fromY, live.y, merge),
+              lerp(frozen.scale * 0.45, live.scale, merge)
+            );
+            s.displayX = pos.x;
+            s.displayY = pos.y;
+
+            const burstScale = s.scaleBurst * (1 + burst * 0.5) * (1 - merge * 0.55);
+            s.displayScale = lerp(frozen.scale * 0.45 * burstScale, live.scale, merge);
+            s.displayDepth = lerp(frozen.depth, live.depth, merge);
+            s.displayAlpha = 255;
+
+            const relax = max(merge, burst * 0.35);
+            relaxDigitDeform(s, live, relax);
+
+            s.friction = lerp(s.friction || 0, 0, 0.12);
+            s.shakeX = 0;
+            s.shakeY = 0;
+          });
+
+          if (this.phaseProgress >= 1) {
+            this.phase = PHASE.RETURN;
+            this.phaseStart = now;
+          }
+          return true;
+        }
+
+        if (this.phase === PHASE.RETURN) {
+          this.phaseProgress = clamp(elapsed / DUR.RETURN, 0, 1);
+          const t = easeOutBack(this.phaseProgress);
+          let allDone = true;
+
+          this.indices.forEach((i) => {
+            const d = digitList[i];
+            const s = this.states[i];
+            const live = d.liveOrbit(cx, cy, rx, ry, angle, now);
+            s.frozenTheta = lerpAngle(s.frozenTheta, live.theta, 0.07 + t * 0.14);
+
+            const pos = clampToViewport(
+              lerp(s.displayX, live.x, t * 0.13 + 0.05),
+              lerp(s.displayY, live.y, t * 0.13 + 0.05),
+              lerp(s.displayScale, live.scale, t * 0.11 + 0.04)
+            );
+            s.displayX = pos.x;
+            s.displayY = pos.y;
+            s.displayScale = lerp(s.displayScale, live.scale, t * 0.11 + 0.04);
+            s.displayDepth = live.depth;
+            s.displayAlpha = 255;
+            s.scaleBurst = lerp(s.scaleBurst, 1, 0.09);
+            relaxDigitDeform(s, live, t * 0.22 + 0.12);
+            s.shakeX *= 0.82;
+            s.shakeY *= 0.82;
+            s.friction = lerp(s.friction || 0, 0, 0.1);
+
+            if (
+              dist(s.displayX, s.displayY, live.x, live.y) > 2.5 ||
+              Math.abs(s.displayRot - live.rot) > 0.04 ||
+              (s.displayFlatten ?? 1) < 0.98 ||
+              Math.abs((s.displayScaleX ?? 1) - 1) > 0.04
+            ) {
+              allDone = false;
+            }
+          });
+
+          if (this.phaseProgress >= 1 || allDone) return false;
+          return true;
+        }
+
+        return false;
+      }
+    }
+
+    function setup() {
+      createCanvas(windowWidth, windowHeight);
+      colorMode(RGB, 255);
+      noiseDetail(3);
+      textAlign(CENTER, CENTER);
+      textStyle(BOLD);
+      for (let i = 0; i < COUNT; i++) digits.push(new Digit(i));
+      globalAngle = -Math.PI * 0.32;
+    }
+
+    function drawAtmosphere(now) {
+      const mist = 8 + globalExpand * 22;
+      for (let i = 0; i < 380; i++) {
+        const x = noise(i * 0.13, 2, now * 0.00004) * width;
+        const y = noise(i * 0.13, 40, now * 0.00004) * height;
+        const a = noise(i * 0.07, 90, now * 0.00012) * mist;
+        fill(skyA(a));
+        noStroke();
+        const s = noise(i, 120, now * 0.0001) * 2.4 + 0.4;
+        ellipse(x, y, s, s * 1.15);
+      }
+    }
+
+    function drawDigitFlowRibbon(pts, now, boost) {
+      const n = pts.length;
+      if (n < 2) return;
+      const t = now * 0.00085;
+      const layers = 9;
+      const substeps = 16;
+
+      for (let i = 0; i < n; i++) {
+        const p0 = pts[(i - 1 + n) % n];
+        const p1 = pts[i];
+        const p2 = pts[(i + 1) % n];
+        const p3 = pts[(i + 2) % n];
+        const segAlpha = Math.min(p1.a, p2.a);
+
+        for (let s = 0; s < substeps; s++) {
+          const u0 = s / substeps;
+          const u1 = (s + 1) / substeps;
+          const a = catmullPt(p0, p1, p2, p3, u0);
+          const b = catmullPt(p0, p1, p2, p3, u1);
+
+          for (let L = 0; L < layers; L++) {
+            const nx = (noise(i * 0.7, s, L, t) - 0.5) * (2.2 + boost * 3.5);
+            const ny = (noise(i * 0.7, s, L + 20, t) - 0.5) * (2.2 + boost * 3.5);
+            stroke(skyA(segAlpha * (0.07 + (L / layers) * 0.16)));
+            strokeWeight(0.45 + L * 0.09);
+            line(a.x + nx, a.y + ny, b.x + nx, b.y + ny);
+          }
+
+          if (s % 2 === 0) {
+            const mx = (a.x + b.x) * 0.5;
+            const my = (a.y + b.y) * 0.5;
+            const gx = (noise(i, s, t) - 0.5) * 5;
+            const gy = (noise(i, s, t + 80) - 0.5) * 5;
+            fill(skyA(segAlpha * (0.05 + boost * 0.04)));
+            noStroke();
+            ellipse(mx + gx, my + gy, 1.4, 1.8);
+          }
+        }
+      }
+      noStroke();
+    }
+
+    function sampleClosedPath(pts, samplesPerSeg) {
+      const n = pts.length;
+      const samples = [];
+      for (let i = 0; i < n; i++) {
+        const p0 = pts[(i - 1 + n) % n];
+        const p1 = pts[i];
+        const p2 = pts[(i + 1) % n];
+        const p3 = pts[(i + 2) % n];
+        for (let s = 0; s < samplesPerSeg; s++) {
+          const u = s / samplesPerSeg;
+          const p = catmullPt(p0, p1, p2, p3, u);
+          const pNext = catmullPt(p0, p1, p2, p3, Math.min(1, u + 0.035));
+          const dx = pNext.x - p.x;
+          const dy = pNext.y - p.y;
+          const len = Math.hypot(dx, dy) || 1;
+          samples.push({
+            x: p.x,
+            y: p.y,
+            nx: -dy / len,
+            ny: dx / len,
+            a: lerp(p1.a, p2.a, u),
+          });
+        }
+      }
+      return samples;
+    }
+
+    function pathCentroid(samples) {
+      let sx = 0;
+      let sy = 0;
+      samples.forEach((s) => {
+        sx += s.x;
+        sy += s.y;
+      });
+      return { x: sx / samples.length, y: sy / samples.length };
+    }
+
+    function drawClothWisps(samples, now, baseWidth, billow) {
+      const t = now * 0.0006;
+      const count = Math.floor(samples.length * 0.22);
+      for (let k = 0; k < count; k++) {
+        const idx = Math.floor((k / count) * samples.length) % samples.length;
+        const s = samples[idx];
+        const flutter = (noise(idx, k, t) - 0.5) * baseWidth * 0.9;
+        const len = baseWidth * (0.9 + billow * 0.35) + flutter;
+        const sx = s.x + s.nx * len * 0.55;
+        const sy = s.y + s.ny * len * 0.55;
+        const ex = s.x + s.nx * len * 1.35 + (noise(k, t) - 0.5) * 30;
+        const ey = s.y + s.ny * len * 1.35 + (noise(k, t + 40) - 0.5) * 30;
+        const cx1 = sx + s.nx * len * 0.35 + (noise(k, 1, t) - 0.5) * 40;
+        const cy1 = sy + s.ny * len * 0.35 + (noise(k, 2, t) - 0.5) * 40;
+        stroke(skyA(10 + globalExpand * 14));
+        strokeWeight(0.65);
+        noFill();
+        bezier(sx, sy, cx1, cy1, ex - s.nx * 18, ey - s.ny * 18, ex, ey);
+      }
+      noStroke();
+    }
+
+    function buildClothOuterEdgeFlow(pts, cen, now, baseWidth, tight, pull) {
+      const dense = sampleClosedPath(pts, 22);
+      const t = now * 0.00042;
+      const outerMul = 1.48;
+      return dense.map((s, idx) => {
+        const flutter = (noise(idx * 0.04, 99, t) - 0.5) * baseWidth * 0.14;
+        const flow = Math.sin(t * 1.55 + idx * 0.085) * baseWidth * 0.1;
+        const drift = (noise(idx * 0.06, t * 0.6, 50) - 0.5) * baseWidth * 0.07;
+        const outDist = baseWidth * outerMul + flutter + flow + drift;
+        let nx = s.nx + (noise(idx, t, 60) - 0.5) * 0.1;
+        let ny = s.ny + (noise(idx, t, 70) - 0.5) * 0.1;
+        const nlen = Math.hypot(nx, ny) || 1;
+        nx /= nlen;
+        ny /= nlen;
+        return {
+          x: s.x + nx * outDist + (cen.x - s.x) * pull * 0.12,
+          y: s.y + ny * outDist + (cen.y - s.y) * pull * 0.12,
+        };
+      });
+    }
+
+    function drawSmoothClosedCurve(points, alpha, weight) {
+      const n = points.length;
+      if (n < 4) return;
+      stroke(skyA(alpha));
+      strokeWeight(weight);
+      strokeCap(ROUND);
+      noFill();
+      beginShape();
+      curveVertex(points[n - 1].x, points[n - 1].y);
+      points.forEach((p) => curveVertex(p.x, p.y));
+      curveVertex(points[0].x, points[0].y);
+      curveVertex(points[1].x, points[1].y);
+      endShape(CLOSE);
+    }
+
+    function drawClothOuterEdge(outer, avgA, now) {
+      const edgeAlpha = clamp(
+        72 + (avgA / 255) * 28 + globalExpand * 22 - globalCompress * 8,
+        58,
+        130
+      );
+      const flow = now * 0.00035;
+      const flowing = outer.map((p, i) => ({
+        x: p.x + Math.sin(flow + i * 0.11) * 1.8,
+        y: p.y + Math.cos(flow * 1.1 + i * 0.09) * 1.6,
+      }));
+
+      drawSmoothClosedCurve(flowing, edgeAlpha * 0.5, 0.35);
+      drawSmoothClosedCurve(flowing, edgeAlpha, 0.62);
+      noStroke();
+    }
+
+    function drawBreathCloth(pts, now) {
+      if (pts.length < 3) return;
+      const samples = sampleClosedPath(pts, 10);
+      const cen = pathCentroid(samples);
+      const t = now * 0.00042;
+      const billow = 1 + globalExpand * 0.62 + Math.sin(t * 1.15) * 0.05;
+      const tight = 1 - globalCompress * 0.48;
+      const baseWidth = Math.min(width, height) * 0.1 * billow * tight;
+      const avgA = samples.reduce((sum, s) => sum + s.a, 0) / samples.length;
+      const pull = globalCompress * 0.11;
+
+      const clothLayers = [
+        { mul: 0.5, alpha: 9, inner: 0.32 },
+        { mul: 0.82, alpha: 13, inner: 0.48 },
+        { mul: 1.12, alpha: 17, inner: 0.62 },
+        { mul: 1.48, alpha: 11, inner: 0.78 },
+      ];
+
+      clothLayers.forEach((layer, li) => {
+        const outer = [];
+        const inner = [];
+
+        samples.forEach((s, idx) => {
+          const flutter = (noise(idx * 0.07, li, t) - 0.5) * baseWidth * 0.42;
+          const wave = Math.sin(t * 2.1 + idx * 0.14 + li * 0.6) * baseWidth * 0.14;
+          const outDist = baseWidth * layer.mul + flutter + wave;
+          const inDist = baseWidth * layer.inner * tight;
+
+          outer.push({
+            x: s.x + s.nx * outDist + (cen.x - s.x) * pull * 0.12,
+            y: s.y + s.ny * outDist + (cen.y - s.y) * pull * 0.12,
+          });
+          inner.push({
+            x: s.x - s.nx * inDist + (cen.x - s.x) * pull * 0.22,
+            y: s.y - s.ny * inDist + (cen.y - s.y) * pull * 0.22,
+          });
+        });
+
+        const layerAlpha =
+          layer.alpha * (0.35 + (avgA / 255) * 0.65) * (0.85 - globalCompress * 0.15 + globalExpand * 0.2);
+        fill(skyA(layerAlpha));
+        noStroke();
+        beginShape();
+        outer.forEach((p) => vertex(p.x, p.y));
+        for (let i = inner.length - 1; i >= 0; i--) vertex(inner[i].x, inner[i].y);
+        endShape(CLOSE);
+      });
+
+      const outerEdge = buildClothOuterEdgeFlow(pts, cen, now, baseWidth, tight, pull);
+      drawClothOuterEdge(outerEdge, avgA, now);
+
+      if (globalExpand > 0.04) drawClothWisps(samples, now, baseWidth, billow);
+    }
+
+    function drawSuckWind(d, size, alpha, suckSpeed, windUx, windUy, emphasis) {
+      if (suckSpeed < 0.08) return;
+      const e = clamp((emphasis ?? suckSpeed) || 0, 0, 1);
+      const lx = windUx ?? 1;
+      const ly = windUy ?? 0;
+      const px = -ly;
+      const py = lx;
+      const streaks = Math.floor(7 + suckSpeed * 16 + e * 6);
+      const len = size * (0.65 + suckSpeed * 3.2 + e * 0.8);
+      const gust = millis() * 0.0035 + d.shakeSeed * 0.02;
+
+      strokeCap(ROUND);
+      for (let i = 0; i < streaks; i++) {
+        const t = streaks > 1 ? i / (streaks - 1) : 0;
+        const back = len * (0.25 + t * 0.85);
+        const spread = (noise(i, d.warpSeed, gust) - 0.5) * size * (0.22 + e * 0.12);
+        const taper = (1 - t * 0.65) * (suckSpeed + e * 0.25);
+        const sr = lerp(SKY[0], 255, e * 0.65);
+        const sg = lerp(SKY[1], 70, e * 0.75);
+        const sb = lerp(SKY[2], 160, e * 0.55);
+        stroke(sr, sg, sb, alpha * 0.42 * taper);
+        strokeWeight(0.45 + taper * (1.6 + e * 0.6));
+        line(
+          -lx * back + px * spread,
+          -ly * back + py * spread,
+          -lx * (back + len * 0.42) + px * spread * 0.6,
+          -ly * (back + len * 0.42) + py * spread * 0.6
+        );
+      }
+      noStroke();
+    }
+
+    function drawCompressSpeedLines(d, size, alpha, emphasis, windUx, windUy) {
+      if (emphasis < 0.1) return;
+      const lx = windUx ?? 1;
+      const ly = windUy ?? 0;
+      const px = -ly;
+      const py = lx;
+      const lines = Math.floor(8 + emphasis * 18);
+      const len = size * (1.0 + emphasis * 2.8);
+      const phase = millis() * 0.004 + d.shakeSeed * 0.015;
+
+      strokeCap(ROUND);
+      for (let i = 0; i < lines; i++) {
+        const u = lines > 1 ? i / (lines - 1) : 0.5;
+        const spread = (u - 0.5) * size * (0.85 + emphasis * 0.35);
+        const jitter = Math.sin(phase + i * 0.9) * size * 0.06 * emphasis;
+        const back = len * (0.35 + noise(i, d.warpSeed, phase) * 0.55);
+        const x1 = px * (spread + jitter) - lx * back;
+        const y1 = py * (spread + jitter) - ly * back;
+        const x2 = px * (spread + jitter * 0.5) - lx * (back + len * 0.55);
+        const y2 = py * (spread + jitter * 0.5) - ly * (back + len * 0.55);
+        const sr = lerp(SKY[0], 255, emphasis * 0.75);
+        const sg = lerp(SKY[1], 40, emphasis * 0.82);
+        const sb = lerp(SKY[2], 150, emphasis * 0.6);
+        stroke(sr, sg, sb, alpha * (0.22 + emphasis * 0.38) * (1 - u * 0.35));
+        strokeWeight(0.55 + emphasis * 1.35);
+        line(x1, y1, x2, y2);
+      }
+      noStroke();
+    }
+
+    function drawCompressGlow(size, emphasis) {
+      if (emphasis < 0.15) return;
+      noFill();
+      stroke(255, 0, 140, 25 + emphasis * 95);
+      strokeWeight(0.8 + emphasis * 2.2);
+      ellipse(0, 0, size * (1.15 + emphasis * 0.55), size * (0.95 + emphasis * 0.45));
+      stroke(SKY[0], SKY[1], SKY[2], 18 + emphasis * 40);
+      strokeWeight(0.5 + emphasis);
+      ellipse(0, 0, size * (1.45 + emphasis * 0.75), size * (1.15 + emphasis * 0.55));
+      noStroke();
+    }
+
+    function drawInhaleWindRush(now) {
+      activeBreaths.forEach((b) => {
+        if (b.phase !== PHASE.INHALE && b.phase !== PHASE.PEAK) return;
+        const pull = b.phase === PHASE.PEAK ? 1 : easeInOutSine(b.phaseProgress);
+        const mx = b.compressCenter.x;
+        const my = b.compressCenter.y;
+        const rush = b.phase === PHASE.PEAK ? 0.85 : easeInExpo(pull) * 0.75;
+
+        b.indices.forEach((i) => {
+          const s = b.states[i];
+          const sx = s.displayX;
+          const sy = s.displayY;
+          const dx = mx - sx;
+          const dy = my - sy;
+          const dl = Math.hypot(dx, dy) || 1;
+          const ux = dx / dl;
+          const uy = dy / dl;
+          const lines = Math.floor(3 + rush * 8);
+          const span = dl * 0.55;
+
+          for (let L = 0; L < lines; L++) {
+            const t = lines > 1 ? L / (lines - 1) : 0;
+            const along = t * span;
+            const w = (noise(L, i, now * 0.0008) - 0.5) * 18;
+            const x1 = sx + ux * along + (-uy) * w;
+            const y1 = sy + uy * along + ux * w;
+            const x2 = x1 - ux * (28 + rush * 42);
+            const y2 = y1 - uy * (28 + rush * 42);
+            stroke(skyA((6 + rush * 22) * (1 - t * 0.4)));
+            strokeWeight(0.35 + rush * 0.5);
+            line(x1, y1, x2, y2);
+          }
+        });
+
+        const rings = 4;
+        for (let r = 0; r < rings; r++) {
+          const phase = (pull * 0.85 + r * 0.2 + now * 0.00055) % 1;
+          const rad = lerp(min(width, height) * 0.2, 12, phase) * rush;
+          stroke(skyA((1 - phase) * 16 * rush));
+          strokeWeight(0.6);
+          noFill();
+          ellipse(mx, my, rad * 2, rad * 1.65);
+        }
+      });
+      noStroke();
+    }
+
+    function drawTimeFriction(d, size, alpha, friction, rubUx, rubUy) {
+      if (friction < 0.03) return;
+      const ux = rubUx ?? 1;
+      const uy = rubUy ?? 0;
+      const px = -uy;
+      const py = ux;
+      const rubs = Math.floor(7 + friction * 6);
+      const span = size * (0.16 + friction * 0.24);
+      const rubSeed = d.shakeSeed * 0.01 + d.warpSeed * 0.003;
+
+      textFont("Helvetica Neue, Helvetica, Arial, sans-serif");
+      textStyle(BOLD);
+      textAlign(CENTER, CENTER);
+      noStroke();
+
+      for (let r = 0; r < rubs; r++) {
+        const t = rubs > 1 ? r / (rubs - 1) : 0;
+        const along = (t - 0.5) * span * 2;
+        const across = (noise(r * 0.7, d.warpSeed, rubSeed) - 0.5) * size * 0.07 * friction;
+        const ox = ux * along + px * across;
+        const oy = uy * along + py * across;
+        const layerA = friction * (0.07 + (1 - Math.abs(t - 0.5) * 1.4) * 0.14);
+        fill(skyA(alpha * layerA));
+        textSize(size * (0.9 - r * 0.012));
+        text(d.label, ox, oy);
+      }
+
+      const passes = Math.floor(3 + friction * 5);
+      stroke(skyA(alpha * 0.22 * friction));
+      strokeWeight(0.35);
+      for (let i = 0; i < passes; i++) {
+        const along = (i / passes - 0.5) * size * 1.1;
+        const shift = (noise(i, d.shakeSeed, rubSeed) - 0.5) * size * 0.35;
+        const x1 = ux * along + px * shift - ux * span * 0.85;
+        const y1 = uy * along + py * shift - uy * span * 0.85;
+        const x2 = ux * along + px * shift + ux * span * 0.45;
+        const y2 = uy * along + py * shift + uy * span * 0.45;
+        line(x1, y1, x2, y2);
+      }
+      noStroke();
+    }
+
+    function drawTexturedDigit(d, size, alpha, textureBoost, friction, rubUx, rubUy, compressEmphasis) {
+      const layers = 10;
+      const t = millis() * 0.0011 + d.shakeSeed * 0.01;
+      const boost = textureBoost || 0;
+      const e = clamp(compressEmphasis || 0, 0, 1);
+      const ink = (a) => compressTint(a, e);
+      const spread = size * (0.038 + boost * 0.055 + e * 0.025);
+      const blurPx = 2 + boost * 3.4 + e * 1.8;
+      const driftT = millis() * 0.00038;
+
+      textFont("Helvetica Neue, Helvetica, Arial, sans-serif");
+      textStyle(BOLD);
+      textAlign(CENTER, CENTER);
+      noStroke();
+
+      push();
+      drawingContext.filter = `blur(${blurPx}px)`;
+      for (let m = 0; m < 6; m++) {
+        const mx = (noise(d.shakeSeed, m * 2.7, t + driftT) - 0.5) * size * 0.16;
+        const my = (noise(d.warpSeed, m * 2.7, t - driftT) - 0.5) * size * 0.16;
+        fill(ink(alpha * (0.06 + m * 0.022)));
+        textSize(size * (1.04 + m * 0.02));
+        text(d.label, mx, my);
+      }
+      for (let h = 0; h < 4; h++) {
+        const hx = (noise(d.shakeSeed, h, t * 0.7) - 0.5) * size * 0.55;
+        const hy = (noise(d.warpSeed, h, t * 0.7) - 0.5) * size * 0.45;
+        fill(ink(alpha * 0.04));
+        ellipse(hx, hy, size * 0.22, size * 0.16);
+      }
+      drawingContext.filter = "none";
+      pop();
+
+      for (let L = 0; L < layers; L++) {
+        const n1 = noise(d.shakeSeed, L * 2.3, t) - 0.5;
+        const n2 = noise(d.warpSeed, L * 1.9, t) - 0.5;
+        fill(ink(alpha * (0.05 + (L / layers) * 0.11)));
+        textSize(size * (0.9 + L * 0.014 + Math.abs(n1) * 0.03));
+        text(d.label, n1 * spread * 2.2, n2 * spread * 2.2);
+      }
+
+      const grains = Math.floor(size * (0.28 + boost * 0.45));
+      for (let g = 0; g < grains; g++) {
+        const ang = (g / grains) * Math.PI * 2 + t * 1.6;
+        const rad = noise(g * 0.2, d.shakeSeed, t) * size * 0.52;
+        const gx = Math.cos(ang) * rad;
+        const gy = Math.sin(ang) * rad * 0.82;
+        fill(ink(alpha * 0.07 * (0.35 + noise(g, t))));
+        ellipse(gx, gy, 1 + noise(g, d.warpSeed, t) * 2.2, 1.2 + noise(g, t) * 2.6);
+      }
+
+      drawTimeFriction(d, size, alpha, friction || 0, rubUx, rubUy);
+
+      push();
+      drawingContext.filter = `blur(${blurPx * 0.38}px)`;
+      fill(ink(alpha * (0.46 + boost * 0.2 + e * 0.22)));
+      textSize(size * 0.96);
+      text(d.label, 0, 0);
+      drawingContext.filter = "none";
+      pop();
+    }
+
+    function startBreathLoop(cx, cy, rx, ry) {
+      if (activeBreaths.length === 0) spawnBreath(cx, cy, rx, ry);
+    }
+
+    function windowResized() {
+      resizeCanvas(windowWidth, windowHeight);
+    }
+
+    function updateBreathVisuals() {
+      let c = 0;
+      let e = 0;
+      activeBreaths.forEach((b) => {
+        if (b.phase === PHASE.INHALE) c = Math.max(c, easeInOutSine(b.phaseProgress));
+        if (b.phase === PHASE.PEAK) c = 1;
+        if (b.phase === PHASE.EXHALE) {
+          const t = b.phaseProgress;
+          e = Math.max(e, easeOutExpo(Math.min(t * 1.15, 1)) * (1 - t * 0.35));
+        }
+      });
+      globalCompress = lerp(globalCompress, c, 0.1);
+      globalExpand = lerp(globalExpand, e, 0.1);
+      if (activeBreaths.length === 0) {
+        globalCompress = lerp(globalCompress, 0, 0.05);
+        globalExpand = lerp(globalExpand, 0, 0.05);
+      }
+    }
+
+    function getUiBreathScaleTarget() {
+      const wave = sin(millis() * 0.00088) * UI_PULSE_AMP;
+      return 1 + wave - globalCompress * UI_COMPRESS_PULL + globalExpand * UI_EXPAND_PUSH;
+    }
+
+    function applyUiBreathTransform() {
+      push();
+      translate(width * 0.5, height * 0.5);
+      scale(uiBreathScale);
+      translate(-width * 0.5, -height * 0.5);
+    }
+
+    function getEllipseLayout() {
+      const cx = width * 0.58;
+      const cy = height * 0.5;
+      const base = Math.min(width, height);
+      const idle = sin(millis() * 0.0011) * 0.014;
+      const breathScale =
+        lerp(1.025, 0.93, globalCompress) * (1 + globalExpand * 0.075) + idle;
+      const rx = base * 0.1 * breathScale;
+      const ry = base * 0.39 * breathScale;
+      return { cx, cy, rx, ry, breathScale };
+    }
+
+    function drawCompressTimeAxisCrackle(now) {
+      const t = now * 0.018;
+      activeBreaths.forEach((b) => {
+        if (b.phase !== PHASE.INHALE && b.phase !== PHASE.PEAK) return;
+
+        const pull = b.phase === PHASE.PEAK ? 1 : easeInOutSine(b.phaseProgress);
+        const mx = b.compressCenter.x;
+        const my = b.compressCenter.y;
+        const seed = b.phaseStart * 0.001;
+        const base = min(width, height) * 0.1;
+        const clusterR = base * (0.24 + pull * 0.3);
+
+        push();
+        rectMode(CORNER);
+        drawTvStaticCluster(mx, my, clusterR, pull, seed, t);
+        drawTvStaticCluster(mx, my, clusterR * 0.55, pull, seed + 77, t * 1.12);
+        pop();
+        noStroke();
+      });
+    }
+
+    function drawBreathRipples(now) {
+      activeBreaths.forEach((b) => {
+        const px = b.compressCenter.x;
+        const py = b.compressCenter.y;
+        const base = min(width, height) * 0.14;
+
+        if (b.phase === PHASE.INHALE || b.phase === PHASE.PEAK) {
+          const t = b.phase === PHASE.PEAK ? 1 : easeInOutSine(b.phaseProgress);
+          for (let i = 0; i < 5; i++) {
+            const phase = (t * 0.9 + i * 0.17 + now * 0.00035) % 1;
+            const r = lerp(base * 1.15, base * 0.08, phase);
+            const a = (1 - phase) * 20 * t;
+            stroke(skyA(a));
+            strokeWeight(0.85);
+            noFill();
+            ellipse(px, py, r * 2, r * 1.75);
+          }
+        }
+
+        if (b.phase === PHASE.EXHALE) {
+          const t = easeOutCubic(b.phaseProgress);
+          for (let i = 0; i < 5; i++) {
+            const phase = (t * 0.95 + i * 0.16) % 1;
+            const r = lerp(base * 0.06, base * 1.25, phase);
+            const a = (1 - phase) * 24 * (1 - t * 0.25);
+            stroke(skyA(a));
+            strokeWeight(0.85);
+            noFill();
+            ellipse(px, py, r * 2, r * 1.75);
+          }
+        }
+      });
+      noStroke();
+    }
+
+    function drawBreathTethers(now) {
+      activeBreaths.forEach((b) => {
+        if (b.phase !== PHASE.INHALE && b.phase !== PHASE.PEAK) return;
+        const pull = b.phase === PHASE.PEAK ? 1 : easeInOutSine(b.phaseProgress);
+        const mx = b.compressCenter.x;
+        const my = b.compressCenter.y;
+        b.indices.forEach((i) => {
+          const s = b.states[i];
+          const sx = s.displayX;
+          const sy = s.displayY;
+          const dx = mx - sx;
+          const dy = my - sy;
+          const dl = Math.hypot(dx, dy) || 1;
+          const ux = dx / dl;
+          const uy = dy / dl;
+          const px = -uy;
+          const py = ux;
+          const rubs = Math.floor(4 + pull * 6);
+
+          for (let r = 0; r < rubs; r++) {
+            const t = rubs > 1 ? r / (rubs - 1) : 0;
+            const along = t * dl * 0.92;
+            const across = (r - (rubs - 1) / 2) * 3.5;
+            stroke(skyA((4 + pull * 14) * (0.35 + (1 - Math.abs(t - 0.5)) * 0.5)));
+            strokeWeight(0.35);
+            line(
+              sx + ux * along + px * across,
+              sy + uy * along + py * across,
+              sx + ux * (along + dl * 0.06) + px * across,
+              sy + uy * (along + dl * 0.06) + py * across
+            );
+          }
+        });
+      });
+      noStroke();
+    }
+
+    function rotationRate() {
+      if (activeBreaths.length === 0) return ROT_SPEED;
+      let rate = ROT_SPEED;
+      activeBreaths.forEach((b) => {
+        rate = Math.min(rate, ROT_SPEED * b.getRotationFactor());
+      });
+      return rate;
+    }
+
+    function updateAllBreaths(now, cx, cy, rx, ry) {
+      if (activeBreaths.length === 0) {
+        ambientLoose = lerp(ambientLoose, 0, 0.06);
+        return;
+      }
+
+      let maxLoose = 0;
+      activeBreaths = activeBreaths.filter((b) => {
+        const alive = b.update(now, cx, cy, rx, ry, globalAngle, digits);
+        maxLoose = Math.max(maxLoose, b.getLoose());
+        return alive;
+      });
+      ambientLoose = lerp(ambientLoose, maxLoose, 0.12);
+    }
+
+    function breathForIndex(i) {
+      for (let b = 0; b < activeBreaths.length; b++) {
+        if (activeBreaths[b].indices.includes(i)) return activeBreaths[b];
+      }
+      return null;
+    }
+
+    function computeOthersFadeTarget() {
+      if (activeBreaths.length === 0) return 1;
+
+      let target = 1;
+      let hasCompress = false;
+
+      activeBreaths.forEach((b) => {
+        if (b.phase === PHASE.INHALE) {
+          hasCompress = true;
+          target = Math.min(target, 1 - easeInOutSine(b.phaseProgress));
+        } else if (b.phase === PHASE.PEAK) {
+          hasCompress = true;
+          target = 0;
+        }
+      });
+
+      if (hasCompress) return target;
+
+      let fadeIn = 0;
+      activeBreaths.forEach((b) => {
+        if (b.phase === PHASE.EXHALE) {
+          fadeIn = Math.max(fadeIn, easeOutCubic(b.phaseProgress));
+        } else if (b.phase === PHASE.RETURN) {
+          fadeIn = 1;
+        }
+      });
+      return fadeIn;
+    }
+
+    function breathCycleTotalMs() {
+      return DUR.INHALE + DUR.PEAK + DUR.EXHALE + DUR.RETURN;
+    }
+
+    function breathImmersionEndMs() {
+      return DUR.INHALE + DUR.PEAK;
+    }
+
+    function getBreathElapsedMs(breath) {
+      if (!breath) return 0;
+      const p = breath.phaseProgress;
+      if (breath.phase === PHASE.INHALE) return p * DUR.INHALE;
+      if (breath.phase === PHASE.PEAK) return DUR.INHALE + p * DUR.PEAK;
+      if (breath.phase === PHASE.EXHALE) return breathImmersionEndMs() + p * DUR.EXHALE;
+      if (breath.phase === PHASE.RETURN) {
+        return breathImmersionEndMs() + DUR.EXHALE + p * DUR.RETURN;
+      }
+      return 0;
+    }
+
+    function isImmersionPhase(phase) {
+      return phase === PHASE.INHALE || phase === PHASE.PEAK;
+    }
+
+    function getImmersionElapsedMs(breath) {
+      if (!breath || !isImmersionPhase(breath.phase)) return 0;
+      if (breath.phase === PHASE.INHALE) return breath.phaseProgress * DUR.INHALE;
+      return DUR.INHALE + breath.phaseProgress * DUR.PEAK;
+    }
+
+    function getImmersionProgress(breath) {
+      if (!breath || !isImmersionPhase(breath.phase)) return 0;
+      return clamp(getImmersionElapsedMs(breath) / breathImmersionEndMs(), 0, 1);
+    }
+
+    function compressionAtTimelineMs(ms) {
+      const imm = breathImmersionEndMs();
+      const exhEnd = imm + DUR.EXHALE;
+      const total = breathCycleTotalMs();
+      ms = clamp(ms, 0, total);
+      if (ms <= DUR.INHALE) return easeInOutSine(ms / DUR.INHALE);
+      if (ms <= imm) return 1;
+      if (ms <= exhEnd) return lerp(1, 0.06, easeOutCubic((ms - imm) / DUR.EXHALE));
+      return lerp(0.06, 0, easeOutCubic((ms - exhEnd) / DUR.RETURN));
+    }
+
+    function drawImmersionTimeGraph(now) {
+      const g = 1.5;
+      const margin = 18;
+      const panelW = min(240, width * 0.28);
+      const panelH = 88;
+      const x0 = margin;
+      const y0 = margin;
+      const chartX = x0 + 10;
+      const chartY = y0 + 26;
+      const chartW = panelW - 20;
+      const chartH = 38;
+      const barY = chartY + chartH + 8;
+      const barH = 10;
+
+      const totalMs = breathCycleTotalMs();
+      const immEndMs = breathImmersionEndMs();
+      const immFrac = immEndMs / totalMs;
+      const primary = activeBreaths.length > 0 ? activeBreaths[0] : null;
+      const elapsed = getBreathElapsedMs(primary);
+      const inImmersion = primary && isImmersionPhase(primary.phase);
+      const immPull = getImmersionProgress(primary);
+      const playX = chartX + (elapsed / totalMs) * chartW;
+
+      push();
+      scale(g);
+      noStroke();
+
+      fill(255, 252);
+      rect(x0, y0, panelW, panelH, 4);
+      stroke(220, 228, 235);
+      strokeWeight(0.8);
+      noFill();
+      rect(x0, y0, panelW, panelH, 4);
+      noStroke();
+
+      fill(40, 40, 45, 220);
+      textFont("Helvetica Neue, Helvetica, Arial, sans-serif");
+      textSize(10);
+      textAlign(LEFT, TOP);
+      text("몰입의 시간", x0 + 10, y0 + 8);
+
+      if (inImmersion) {
+        const badgeW = 40;
+        const badgeH = 14;
+        const badgeX = x0 + panelW - 10 - badgeW;
+        const badgeY = y0 + 6;
+        drawMagentaNoiseBadge(
+          badgeX,
+          badgeY,
+          badgeW,
+          badgeH,
+          immPull,
+          (primary.phaseStart || 0) * 0.001 + 500,
+          now * 0.018
+        );
+      }
+
+      const immX1 = chartX;
+      const immX2 = chartX + chartW * immFrac;
+      fill(255, 0, 140, 18);
+      rect(immX1, chartY, immX2 - immX1, chartH);
+      fill(0, 210, 255, 12);
+      rect(immX1 + 2, chartY + 2, immX2 - immX1 - 4, chartH - 4);
+
+      const steps = 48;
+      noFill();
+      stroke(SKY[0], SKY[1], SKY[2], 90);
+      strokeWeight(0.6);
+      beginShape();
+      for (let i = 0; i <= steps; i++) {
+        const u = i / steps;
+        const ms = u * totalMs;
+        const px = chartX + u * chartW;
+        const py = chartY + chartH - compressionAtTimelineMs(ms) * (chartH - 4);
+        vertex(px, py);
+      }
+      endShape();
+
+      stroke(255, 0, 140, inImmersion ? 220 : 140);
+      strokeWeight(inImmersion ? 1.8 : 1.2);
+      beginShape();
+      const immSteps = Math.max(2, Math.floor(steps * immFrac));
+      for (let i = 0; i <= immSteps; i++) {
+        const u = (i / immSteps) * immFrac;
+        const ms = u * totalMs;
+        const px = chartX + u * chartW;
+        const py = chartY + chartH - compressionAtTimelineMs(ms) * (chartH - 4);
+        vertex(px, py);
+      }
+      endShape();
+
+      const segments = [
+        { dur: DUR.INHALE + DUR.PEAK, special: true },
+        { dur: DUR.EXHALE, special: false },
+        { dur: DUR.RETURN, special: false },
+      ];
+      let segX = chartX;
+      segments.forEach((seg) => {
+        const segW = (seg.dur / totalMs) * chartW;
+        if (seg.special) {
+          for (let px = segX; px < segX + segW - 2; px += 5) {
+            const col = NOISE_COLORS[Math.floor((px + now * 0.02) % NOISE_COLORS.length)];
+            fill(col.rgb[0], col.rgb[1], col.rgb[2], 165);
+            rect(px, barY, 3, barH);
+          }
+          fill(255, 0, 140, 40);
+          rect(segX, barY, segW, barH);
+        } else {
+          fill(SKY[0], SKY[1], SKY[2], 55);
+          rect(segX, barY, segW, barH);
+        }
+        segX += segW;
+      });
+
+      stroke(30, 30, 35, primary ? 200 : 80);
+      strokeWeight(1.2);
+      line(playX, chartY - 2, playX, barY + barH + 2);
+      fill(inImmersion ? color(255, 0, 140) : color(60, 60, 65));
+      noStroke();
+      ellipse(playX, chartY + chartH - compressionAtTimelineMs(elapsed) * (chartH - 4), 5, 5);
+
+      textSize(8);
+      fill(100, 105, 115);
+      textAlign(LEFT, TOP);
+      text("몰입", chartX, barY + barH + 2);
+      textAlign(CENTER, TOP);
+      text("보내기", chartX + chartW * (immEndMs + DUR.EXHALE * 0.5) / totalMs, barY + barH + 2);
+      textAlign(RIGHT, TOP);
+      text("복귀", chartX + chartW, barY + barH + 2);
+
+      pop();
+      noStroke();
+    }
+
+    function draw() {
+      background(255);
+      const now = millis();
+      let { cx, cy, rx, ry } = getEllipseLayout();
+
+      startBreathLoop(cx, cy, rx, ry);
+
+      globalAngle += rotationRate();
+      updateAllBreaths(now, cx, cy, rx, ry);
+      startBreathLoop(cx, cy, rx, ry);
+      updateBreathVisuals();
+      uiBreathScale = lerp(uiBreathScale, getUiBreathScaleTarget(), 0.08);
+
+      ({ cx, cy, rx, ry } = getEllipseLayout());
+
+      applyUiBreathTransform();
+
+      drawAtmosphere(now);
+
+      const othersFadeTarget = computeOthersFadeTarget();
+      globalOthersFade = lerp(globalOthersFade, othersFadeTarget, 0.12);
+      const drawList = [];
+
+      digits.forEach((d, i) => {
+        const breath = breathForIndex(i);
+        if (breath) {
+          const s = breath.states[i];
+          d.displayX = s.displayX;
+          d.displayY = s.displayY;
+          d.displayScale = s.displayScale;
+          d.displayRot = s.displayRot;
+          d.displayDepth = s.displayDepth;
+          d.displayAlpha = s.displayAlpha;
+          d.shakeX = s.shakeX;
+          d.shakeY = s.shakeY;
+          d.shearX = s.shearX;
+          d.shearY = s.shearY;
+          d.friction = s.friction ?? 0;
+          d.rubUx = s.rubUx ?? 1;
+          d.rubUy = s.rubUy ?? 0;
+          d.suckSpeed = s.suckSpeed ?? 0;
+          d.windUx = s.windUx ?? 1;
+          d.windUy = s.windUy ?? 0;
+          d.compressEmphasis = s.compressEmphasis ?? 0;
+          d.displayFlatten = s.displayFlatten ?? 1;
+          d.displayScaleX = s.displayScaleX ?? 1;
+          drawList.push({ digit: d, depth: s.displayDepth });
+        } else {
+          const o = d.liveOrbit(cx, cy, rx, ry, globalAngle, now);
+          d.displayX = o.x;
+          d.displayY = o.y;
+          d.displayScale = o.scale;
+          d.displayDepth = o.depth;
+          d.displayAlpha = 255 * globalOthersFade;
+          d.shakeX = 0;
+          d.shakeY = 0;
+          resetDigitPose(d, o);
+          drawList.push({ digit: d, depth: o.depth });
+        }
+      });
+
+      const textureBoost = globalCompress * 0.85 + globalExpand * 0.25;
+      const flowPts = digits.map((d) => {
+        const clamped = clampToViewport(
+          d.displayX + (d.shakeX || 0),
+          d.displayY + (d.shakeY || 0),
+          d.displayScale
+        );
+        return { x: clamped.x, y: clamped.y, a: d.displayAlpha };
+      });
+      drawBreathCloth(flowPts, now);
+      drawDigitFlowRibbon(flowPts, now, textureBoost);
+
+      drawBreathRipples(now);
+      drawCompressTimeAxisCrackle(now);
+      drawInhaleWindRush(now);
+      drawBreathTethers(now);
+
+      drawList.sort((a, b) => a.depth - b.depth);
+
+      drawList.forEach(({ digit: d }) => {
+        const clamped = clampToViewport(
+          d.displayX + (d.shakeX || 0),
+          d.displayY + (d.shakeY || 0),
+          d.displayScale
+        );
+
+        push();
+        translate(clamped.x, clamped.y);
+        const emp = d.compressEmphasis || 0;
+        drawCompressGlow(d.displayScale, emp);
+        drawCompressSpeedLines(
+          d,
+          d.displayScale,
+          d.displayAlpha,
+          emp,
+          d.windUx,
+          d.windUy
+        );
+        drawSuckWind(
+          d,
+          d.displayScale,
+          d.displayAlpha,
+          d.suckSpeed || 0,
+          d.windUx,
+          d.windUy,
+          emp
+        );
+        rotate(d.displayRot);
+        scale(d.displayScaleX || 1, d.displayFlatten ?? 1);
+        applyMatrix(1, d.shearY || 0, d.shearX || 0, 1, 0, 0);
+        drawTexturedDigit(
+          d,
+          d.displayScale,
+          d.displayAlpha,
+          textureBoost,
+          d.friction || 0,
+          d.rubUx,
+          d.rubUy,
+          emp
+        );
+        pop();
+      });
+
+      pop();
+      drawImmersionTimeGraph(now);
+    }
+  </script>
+</body>
+</html>
